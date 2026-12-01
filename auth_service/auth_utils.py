@@ -1,5 +1,7 @@
 import hashlib
+import re
 import secrets
+import unicodedata
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -7,6 +9,9 @@ import jwt
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
 
+EMAIL_DOMAIN = "ntc.edu.ph"
+STUDENT_ID_START = 424001234
+STUDENT_ID_MAX = 424009999  # 42400 + 4 digits
 
 def hash_password(raw_password: str) -> str:
     return make_password(raw_password)
@@ -63,3 +68,25 @@ def split_full_name(full_name: str) -> tuple[str, str]:
     if len(parts) == 1:
         return parts[0], ""
     return parts[0], " ".join(parts[1:])
+
+
+def _clean_name_part(value: str) -> str:
+    """'Dela Cruz' -> 'delacruz', 'Ñoño' -> 'nono'."""
+    ascii_only = (
+        unicodedata.normalize("NFKD", value or "")
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    return re.sub(r"[^a-z0-9]", "", ascii_only.lower())
+
+
+def build_instructor_email_local(first: str, middle: str, last: str) -> str:
+    """Juan / Boni / Dela Cruz -> 'jb.delacruz'."""
+    first_initial = _clean_name_part(first)[:1]
+    middle_initial = _clean_name_part(middle)[:1]
+    last_clean = _clean_name_part(last)
+    if not (first_initial and middle_initial and last_clean):
+        raise ValueError(
+            "firstName, middleName and lastName must contain letters or digits"
+        )
+    return f"{first_initial}{middle_initial}.{last_clean}"

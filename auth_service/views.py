@@ -1,24 +1,27 @@
 import json
 
 import jwt
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
 from auth_service.auth_utils import (
+    EMAIL_DOMAIN,
+    STUDENT_ID_MAX,
+    STUDENT_ID_START,
+    build_instructor_email_local,
     create_access_token,
     create_refresh_token_value,
     decode_access_token,
     generate_user_code,
     hash_password,
     hash_token,
-    split_full_name,
     verify_password,
 )
 
-from .models import AdminProfile, InstructorProfile, RefreshToken, StudentProfile, User
+from .models import InstructorProfile, RefreshToken, StudentProfile, User
 
 
 def _parse_json(request):
@@ -46,6 +49,42 @@ def _get_bearer_user(request):
     return User.objects.filter(user_code=user_code, is_active=True).first()
 
 
+def _require_admin(request):
+    """Returns (admin_user, error_response)."""
+    user = _get_bearer_user(request)
+    if not user:
+        return None, JsonResponse({"error": "Unauthorized"}, status=401)
+    if user.role != User.Role.ADMIN:
+        return None, JsonResponse(
+            {"error": "Forbidden: only an admin can register accounts"}, status=403
+        )
+    return user, None
+
+
+def _next_student_id():
+    """424001234, 424001235, ... or None when 424009999 is used up."""
+    last = (
+        StudentProfile.objects.filter(student_id__regex=r"^42400[0-9]{4}$")
+        .order_by("-student_id")
+        .values_list("student_id", flat=True)
+        .first()
+    )
+    number = STUDENT_ID_START if last is None else max(STUDENT_ID_START, int(last) + 1)
+    return None if number > STUDENT_ID_MAX else str(number)
+
+
+def _unique_instructor_email(local_part):
+    """jb.delacruz@ntc.edu.ph, or jb.delacruz2@... if that one is taken."""
+    candidate = f"{local_part}@{EMAIL_DOMAIN}"
+    suffix = 2
+    while (
+        User.objects.filter(email=candidate).exists()
+        or InstructorProfile.objects.filter(ntc_email=candidate).exists()
+    ):
+        candidate = f"{local_part}{suffix}@{EMAIL_DOMAIN}"
+        suffix += 1
+    return candidate
+
 @require_GET
 def health_check(request):
     return JsonResponse(
@@ -61,81 +100,110 @@ def health_check(request):
 @csrf_exempt
 @require_POST
 def register(request):
+    _, denied = _require_admin(request)
+    if denied:
+        return denied
+
     data = _parse_json(request)
     if data is None:
         return JsonResponse({"error": "Invalid JSON payload"}, status=400)
 
-    email = (data.get("email") or "").strip().lower()
+    role = (data.get("role") or "").strip().upper()
     password = data.get("password") or ""
-    full_name = (data.get("fullName") or "").strip()
-    role = (data.get("role") or "STUDENT").strip().upper()
+    first = (data.get("firstName") or "").strip()
+    middle = (data.get("middleName") or "").strip()
+    last = (data.get("lastName") or "").strip()
 
-    if not email or not password or not full_name:
+    if role not in {User.Role.STUDENT, User.Role.INSTRUCTOR}:
         return JsonResponse(
-            {"error": "email, password, and fullName are required"}, status=400
+            {"error": "role must be STUDENT or INSTRUCTOR"}, status=400
+        )
+    if not password or not first or not last:
+        return JsonResponse(
+            {"error": "password, firstName and lastName are required"}, status=400
         )
 
-    valid_roles = {User.Role.STUDENT, User.Role.INSTRUCTOR, User.Role.ADMIN}
-    if role not in valid_roles:
-        return JsonResponse({"error": "Invalid role"}, status=400)
+    email_local = None
+    if role == User.Role.INSTRUCTOR:
+        if not middle:
+            return JsonResponse(
+                {"error": "middleName is required for instructors"}, status=400
+            )
+        try:
+            email_local = build_instructor_email_local(first, middle, last)
+        except ValueError as exc:
+            return JsonResponse({"error": str(exc)}, status=400)
 
-    if User.objects.filter(email=email).exists():
-        return JsonResponse({"error": "Email already registered"}, status=409)
+    full_name = " ".join(part for part in (first, middle, last) if part)
+    user = None
+    student_id = None
 
-    firstname, lastname = split_full_name(full_name)
+    # Retry in case two admins register at the same moment and get the same ID/email.
+    for _ in range(5):
+        try:
+            with transaction.atomic():
+                if role == User.Role.STUDENT:
+                    student_id = _next_student_id()
+                    if student_id is None:
+                        return JsonResponse(
+                            {"error": "Student ID range is exhausted"}, status=409
+                        )
+                    email = f"{student_id}@{EMAIL_DOMAIN}"
+                else:
+                    email = _unique_instructor_email(email_local)
 
-    with transaction.atomic():
-        user = User.objects.create(
-            user_code=generate_user_code(),
-            email=email,
-            password_hash=hash_password(password),
-            full_name=full_name,
-            role=role,
-            is_active=True,
+                user = User.objects.create(
+                    user_code=generate_user_code(),
+                    email=email,
+                    password_hash=hash_password(password),
+                    full_name=full_name,
+                    role=role,
+                    is_active=True,
+                )
+
+                if role == User.Role.STUDENT:
+                    StudentProfile.objects.create(
+                        user=user,
+                        student_id=student_id,
+                        firstname=first,
+                        middlename=middle,
+                        lastname=last,
+                        program=data.get("program"),
+                        year_level=data.get("yearLevel"),
+                        ntc_email=email,
+                        is_active=True,
+                    )
+                else:
+                    InstructorProfile.objects.create(
+                        user=user,
+                        firstname=first,
+                        middlename=middle,
+                        lastname=last,
+                        ntc_email=email,
+                        subjects=data.get("subjects") or [],
+                        is_active=True,
+                    )
+            break
+        except IntegrityError:
+            user = None
+            continue
+
+    if user is None:
+        return JsonResponse(
+            {"error": "Could not generate a unique account, please try again"},
+            status=409,
         )
 
-        if role == User.Role.STUDENT:
-            student_id = (
-                data.get("studentId")
-                or f"STU-{user.user_code.removeprefix('usr_').upper()}"
-            ).strip()
-            StudentProfile.objects.create(
-                user=user,
-                student_id=student_id,
-                firstname=firstname,
-                lastname=lastname,
-                program=data.get("program"),
-                year_level=data.get("yearLevel"),
-                ntc_email=(data.get("ntcEmail") or email).strip().lower(),
-                is_active=True,
-            )
-        elif role == User.Role.INSTRUCTOR:
-            InstructorProfile.objects.create(
-                user=user,
-                firstname=firstname,
-                lastname=lastname,
-                ntc_email=(data.get("ntcEmail") or email).strip().lower(),
-                subjects=data.get("subjects") or [],
-                is_active=True,
-            )
-        elif role == User.Role.ADMIN:
-            AdminProfile.objects.create(
-                user=user,
-                firstname=firstname,
-                lastname=lastname,
-                ntc_email=(data.get("ntcEmail") or email).strip().lower(),
-            )
-
-    return JsonResponse(
-        {
-            "userId": user.user_code,
-            "email": user.email,
-            "role": user.role,
-            "createdAt": user.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        },
-        status=201,
-    )
-
+    body = {
+        "userId": user.user_code,
+        "email": user.email,
+        "fullName": user.full_name,
+        "role": user.role,
+        "createdAt": user.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if student_id:
+        body["studentId"] = student_id
+    return JsonResponse(body, status=201)
 
 @csrf_exempt
 @require_POST

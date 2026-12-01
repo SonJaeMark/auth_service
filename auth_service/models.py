@@ -29,6 +29,7 @@ class StudentProfile(models.Model):
     )
     student_id = models.CharField(max_length=64, unique=True)
     firstname = models.CharField(max_length=120)
+    middlename = models.CharField(max_length=120, blank=True, default="")
     lastname = models.CharField(max_length=120)
     program = models.CharField(max_length=120, blank=True, null=True)
     year_level = models.IntegerField(blank=True, null=True)
@@ -48,6 +49,7 @@ class InstructorProfile(models.Model):
         related_name="instructor_profile",
     )
     firstname = models.CharField(max_length=120)
+    middlename = models.CharField(max_length=120, blank=True, default="")
     lastname = models.CharField(max_length=120)
     ntc_email = models.EmailField(unique=True)
     subjects = models.JSONField(default=list)
@@ -63,6 +65,7 @@ class AdminProfile(models.Model):
         User, on_delete=models.CASCADE, primary_key=True, related_name="admin_profile"
     )
     firstname = models.CharField(max_length=120)
+    middlename = models.CharField(max_length=120, blank=True, default="")
     lastname = models.CharField(max_length=120)
     ntc_email = models.EmailField(unique=True)
     created_at = models.DateTimeField(auto_now_add=True)
