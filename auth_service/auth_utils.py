@@ -35,13 +35,18 @@ def create_access_token(user) -> tuple[str, int]:
     payload = {
         "iss": settings.JWT_ISSUER,
         "sub": user.user_code,
-        "sub": user.user_code,
+        # "sub": user.user_code,
         "uid": str(user.id),
         "email": user.email,
         "role": user.role,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(seconds=ttl)).timestamp()),
     }
+    if user.role == "STUDENT":
+        profile = getattr(user, "student_profile", None)  # missing profile -> None
+        if profile:
+            payload["studentId"] = profile.student_id
+            payload["yearLevel"] = profile.year_level
     token = jwt.encode(
         payload, settings.JWT_SIGNING_SECRET, algorithm=settings.JWT_ALGORITHM
     )
