@@ -14,7 +14,7 @@ JWT_SIGNING_SECRET = os.environ.get("JWT_SIGNING_SECRET", SECRET_KEY)
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_TTL_SECONDS = int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "3600"))
 REFRESH_TOKEN_TTL_DAYS = int(os.environ.get("REFRESH_TOKEN_TTL_DAYS", "7"))
-
+JWT_ISSUER = os.environ.get("JWT_ISSUER", "pyproctor-auth-service")
 DEBUG = os.environ.get("DEBUG", "0") == "1"
 ALLOWED_HOSTS = [
     h.strip()
