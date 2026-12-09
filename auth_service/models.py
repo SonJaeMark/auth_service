@@ -33,6 +33,7 @@ class StudentProfile(models.Model):
     lastname = models.CharField(max_length=120)
     program = models.CharField(max_length=120, blank=True, null=True)
     year_level = models.IntegerField(blank=True, null=True)
+    block = models.IntegerField(blank=True, null=True)   # NEW
     ntc_email = models.EmailField(unique=True)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)

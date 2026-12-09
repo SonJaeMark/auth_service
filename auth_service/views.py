@@ -85,6 +85,20 @@ def _unique_instructor_email(local_part):
         suffix += 1
     return candidate
 
+def _parse_block(value):
+    """Returns (block, error_message). Empty -> (None, None)."""
+    if value in (None, ""):
+        return None, None
+    if isinstance(value, (bool, float)):
+        return None, "block must be a whole number"
+    try:
+        block = int(str(value).strip())
+    except ValueError:
+        return None, "block must be a whole number"
+    if block < 1:
+        return None, "block must be 1 or more"
+    return block, None
+
 @require_GET
 def health_check(request):
     return JsonResponse(
@@ -122,6 +136,12 @@ def register(request):
         return JsonResponse(
             {"error": "password, firstName and lastName are required"}, status=400
         )
+
+    block = None
+    if role == User.Role.STUDENT:
+        block, block_error = _parse_block(data.get("block"))
+        if block_error:
+            return JsonResponse({"error": block_error}, status=400)
 
     email_local = None
     if role == User.Role.INSTRUCTOR:
@@ -170,6 +190,7 @@ def register(request):
                         lastname=last,
                         program=data.get("program"),
                         year_level=data.get("yearLevel"),
+                        block=block,  
                         ntc_email=email,
                         is_active=True,
                     )
@@ -203,6 +224,7 @@ def register(request):
     }
     if student_id:
         body["studentId"] = student_id
+        body["block"] = block
     return JsonResponse(body, status=201)
 
 @csrf_exempt
