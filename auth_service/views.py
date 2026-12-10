@@ -7,6 +7,17 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
+from django.db import transaction
+from django.db.models import Q
+from django.http import JsonResponse
+from django.utils import timezone
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_http_methods
+
+from .models import InstructorProfile, RefreshToken, StudentProfile, User
+from .views import _get_bearer_user, _parse_json
+
+
 from auth_service.auth_utils import (
     EMAIL_DOMAIN,
     STUDENT_ID_MAX,
@@ -332,3 +343,130 @@ def me(request):
         },
         status=200,
     )
+
+DEFAULT_PAGE_SIZE = 20
+MAX_PAGE_SIZE = 100
+
+
+def _error(message, status):
+    return JsonResponse({"error": message}, status=status)
+
+
+def _require_admin(request):
+    """Returns (admin_user, error_response)."""
+    user = _get_bearer_user(request)
+    if not user:
+        return None, _error("Unauthorized", 401)
+    if user.role != User.Role.ADMIN:
+        return None, _error("Forbidden: admin only", 403)
+    return user, None
+
+
+def _positive_int(value, default):
+    """Query string number >= 1, or None if invalid."""
+    if value is None:
+        return default
+    if not value.isdecimal() or len(value) > 9 or int(value) < 1:
+        return None
+    return int(value)
+
+
+def _user_json(user):
+    data = {
+        "userId": user.user_code,
+        "email": user.email,
+        "fullName": user.full_name,
+        "role": user.role,
+        "isActive": user.is_active,
+        "createdAt": user.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updatedAt": user.updated_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if user.role == User.Role.STUDENT:
+        profile = getattr(user, "student_profile", None)
+        if profile:
+            data.update(
+                studentId=profile.student_id,
+                program=profile.program,
+                yearLevel=profile.year_level,
+                block=profile.block,
+            )
+    return data
+
+@require_GET
+def list_users(request):
+    _, denied = _require_admin(request)
+    if denied:
+        return denied
+
+    users = User.objects.select_related("student_profile").order_by(
+        "created_at", "user_code"
+    )
+
+    role = request.GET.get("role", "").strip().upper()
+    if role:
+        if role not in User.Role.values:
+            return _error("role must be STUDENT, INSTRUCTOR or ADMIN", 400)
+        users = users.filter(role=role)
+
+    is_active = request.GET.get("isActive", "").strip().lower()
+    if is_active:
+        if is_active not in ("true", "false"):
+            return _error("isActive must be true or false", 400)
+        users = users.filter(is_active=is_active == "true")
+
+    search = request.GET.get("search", "").strip()
+    if search:
+        users = users.filter(
+            Q(email__icontains=search)
+            | Q(full_name__icontains=search)
+            | Q(student_profile__student_id__icontains=search)
+        )
+
+    page = _positive_int(request.GET.get("page"), 1)
+    page_size = _positive_int(request.GET.get("pageSize"), DEFAULT_PAGE_SIZE)
+    if page is None or page_size is None:
+        return _error("page and pageSize must be whole numbers, 1 or more", 400)
+    page_size = min(page_size, MAX_PAGE_SIZE)
+    start = (page - 1) * page_size
+
+    return JsonResponse(
+        {
+            "count": users.count(),
+            "page": page,
+            "pageSize": page_size,
+            "results": [_user_json(u) for u in users[start : start + page_size]],
+        }
+    )
+
+
+@csrf_exempt
+@require_http_methods(["PATCH"])
+def set_user_status(request, user_code):
+    admin, denied = _require_admin(request)
+    if denied:
+        return denied
+
+    data = _parse_json(request)
+    if not isinstance(data, dict) or not isinstance(data.get("isActive"), bool):
+        return _error('Body must be {"isActive": true} or {"isActive": false}', 400)
+    is_active = data["isActive"]
+
+    with transaction.atomic():
+        user = User.objects.select_for_update().filter(user_code=user_code).first()
+        if user is None:
+            return _error("User not found", 404)
+        if user.pk == admin.pk and not is_active:
+            return _error("You cannot deactivate your own account", 409)
+
+        user.is_active = is_active
+        user.save(update_fields=["is_active", "updated_at"])
+        StudentProfile.objects.filter(user=user).update(is_active=is_active)
+        InstructorProfile.objects.filter(user=user).update(is_active=is_active)
+
+        # Reactivating must not bring old sessions back.
+        if not is_active:
+            RefreshToken.objects.filter(user=user, revoked_at__isnull=True).update(
+                revoked_at=timezone.now()
+            )
+
+    return JsonResponse(_user_json(user))
