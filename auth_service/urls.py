@@ -9,10 +9,6 @@ urlpatterns = [
     path("refresh", views.refresh_token, name="auth-refresh"),
     path("logout", views.logout, name="auth-logout"),
     path("me", views.me, name="auth-me"),
-    path("users", views_users.list_users, name="auth-users"),
-    path(
-        "users/<str:user_code>/status",
-        views_users.set_user_status,
-        name="auth-user-status",
-    ),
+    path("users", views.list_users, name="auth-users"),
+    path("users/<str:user_code>/status", views.set_user_status, name="auth-user-status"),
 ]

@@ -2,21 +2,11 @@ import json
 
 import jwt
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_GET, require_POST
-
-from django.db import transaction
-from django.db.models import Q
-from django.http import JsonResponse
-from django.utils import timezone
-from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_GET, require_http_methods
-
-from .models import InstructorProfile, RefreshToken, StudentProfile, User
-from .views import _get_bearer_user, _parse_json
-
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from auth_service.auth_utils import (
     EMAIL_DOMAIN,
@@ -34,12 +24,22 @@ from auth_service.auth_utils import (
 
 from .models import InstructorProfile, RefreshToken, StudentProfile, User
 
+DEFAULT_PAGE_SIZE = 20
+MAX_PAGE_SIZE = 100
+
+
+# ---------------------------------------------------------------- helpers
+
 
 def _parse_json(request):
     try:
         return json.loads(request.body.decode("utf-8") or "{}")
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None
+
+
+def _error(message, status):
+    return JsonResponse({"error": message}, status=status)
 
 
 def _get_bearer_user(request):
@@ -64,11 +64,9 @@ def _require_admin(request):
     """Returns (admin_user, error_response)."""
     user = _get_bearer_user(request)
     if not user:
-        return None, JsonResponse({"error": "Unauthorized"}, status=401)
+        return None, _error("Unauthorized", 401)
     if user.role != User.Role.ADMIN:
-        return None, JsonResponse(
-            {"error": "Forbidden: only an admin can register accounts"}, status=403
-        )
+        return None, _error("Forbidden: admin only", 403)
     return user, None
 
 
@@ -96,6 +94,7 @@ def _unique_instructor_email(local_part):
         suffix += 1
     return candidate
 
+
 def _parse_block(value):
     """Returns (block, error_message). Empty -> (None, None)."""
     if value in (None, ""):
@@ -109,257 +108,6 @@ def _parse_block(value):
     if block < 1:
         return None, "block must be 1 or more"
     return block, None
-
-@require_GET
-def health_check(request):
-    return JsonResponse(
-        {
-            "status": "UP",
-            "service": "auth-service",
-            "timestamp": timezone.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        },
-        status=200,
-    )
-
-
-@csrf_exempt
-@require_POST
-def register(request):
-    _, denied = _require_admin(request)
-    if denied:
-        return denied
-
-    data = _parse_json(request)
-    if data is None:
-        return JsonResponse({"error": "Invalid JSON payload"}, status=400)
-
-    role = (data.get("role") or "").strip().upper()
-    password = data.get("password") or ""
-    first = (data.get("firstName") or "").strip()
-    middle = (data.get("middleName") or "").strip()
-    last = (data.get("lastName") or "").strip()
-
-    if role not in {User.Role.STUDENT, User.Role.INSTRUCTOR}:
-        return JsonResponse(
-            {"error": "role must be STUDENT or INSTRUCTOR"}, status=400
-        )
-    if not password or not first or not last:
-        return JsonResponse(
-            {"error": "password, firstName and lastName are required"}, status=400
-        )
-
-    block = None
-    if role == User.Role.STUDENT:
-        block, block_error = _parse_block(data.get("block"))
-        if block_error:
-            return JsonResponse({"error": block_error}, status=400)
-
-    email_local = None
-    if role == User.Role.INSTRUCTOR:
-        if not middle:
-            return JsonResponse(
-                {"error": "middleName is required for instructors"}, status=400
-            )
-        try:
-            email_local = build_instructor_email_local(first, middle, last)
-        except ValueError as exc:
-            return JsonResponse({"error": str(exc)}, status=400)
-
-    full_name = " ".join(part for part in (first, middle, last) if part)
-    user = None
-    student_id = None
-
-    # Retry in case two admins register at the same moment and get the same ID/email.
-    for _ in range(5):
-        try:
-            with transaction.atomic():
-                if role == User.Role.STUDENT:
-                    student_id = _next_student_id()
-                    if student_id is None:
-                        return JsonResponse(
-                            {"error": "Student ID range is exhausted"}, status=409
-                        )
-                    email = f"{student_id}@{EMAIL_DOMAIN}"
-                else:
-                    email = _unique_instructor_email(email_local)
-
-                user = User.objects.create(
-                    user_code=generate_user_code(),
-                    email=email,
-                    password_hash=hash_password(password),
-                    full_name=full_name,
-                    role=role,
-                    is_active=True,
-                )
-
-                if role == User.Role.STUDENT:
-                    StudentProfile.objects.create(
-                        user=user,
-                        student_id=student_id,
-                        firstname=first,
-                        middlename=middle,
-                        lastname=last,
-                        program=data.get("program"),
-                        year_level=data.get("yearLevel"),
-                        block=block,  
-                        ntc_email=email,
-                        is_active=True,
-                    )
-                else:
-                    InstructorProfile.objects.create(
-                        user=user,
-                        firstname=first,
-                        middlename=middle,
-                        lastname=last,
-                        ntc_email=email,
-                        subjects=data.get("subjects") or [],
-                        is_active=True,
-                    )
-            break
-        except IntegrityError:
-            user = None
-            continue
-
-    if user is None:
-        return JsonResponse(
-            {"error": "Could not generate a unique account, please try again"},
-            status=409,
-        )
-
-    body = {
-        "userId": user.user_code,
-        "email": user.email,
-        "fullName": user.full_name,
-        "role": user.role,
-        "createdAt": user.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    if student_id:
-        body["studentId"] = student_id
-        body["block"] = block
-    return JsonResponse(body, status=201)
-
-@csrf_exempt
-@require_POST
-def login(request):
-    data = _parse_json(request)
-    if data is None:
-        return JsonResponse({"error": "Invalid JSON payload"}, status=400)
-
-    email = (data.get("email") or "").strip().lower()
-    password = data.get("password") or ""
-
-    user = User.objects.filter(email=email, is_active=True).first()
-    if not user or not verify_password(password, user.password_hash):
-        return JsonResponse({"error": "Invalid credentials"}, status=401)
-
-    access_token, expires_in = create_access_token(user)
-    raw_refresh, refresh_hash, expires_at = create_refresh_token_value()
-
-    RefreshToken.objects.create(
-        user=user,
-        token_hash=refresh_hash,
-        expires_at=expires_at,
-    )
-
-    return JsonResponse(
-        {
-            "accessToken": access_token,
-            "refreshToken": raw_refresh,
-            "tokenType": "Bearer",
-            "expiresIn": expires_in,
-        },
-        status=200,
-    )
-
-
-@csrf_exempt
-@require_POST
-def refresh_token(request):
-    data = _parse_json(request)
-    if data is None:
-        return JsonResponse({"error": "Invalid JSON payload"}, status=400)
-
-    raw_refresh = (data.get("refreshToken") or "").strip()
-    if not raw_refresh:
-        return JsonResponse({"error": "refreshToken is required"}, status=400)
-
-    token_record = (
-        RefreshToken.objects.select_related("user")
-        .filter(
-            token_hash=hash_token(raw_refresh),
-            revoked_at__isnull=True,
-            expires_at__gt=timezone.now(),
-            user__is_active=True,
-        )
-        .first()
-    )
-    if not token_record:
-        return JsonResponse({"error": "Invalid or expired refresh token"}, status=401)
-
-    access_token, expires_in = create_access_token(token_record.user)
-    return JsonResponse(
-        {
-            "accessToken": access_token,
-            "expiresIn": expires_in,
-        },
-        status=200,
-    )
-
-
-@csrf_exempt
-@require_POST
-def logout(request):
-    user = _get_bearer_user(request)
-    if not user:
-        return JsonResponse({"error": "Unauthorized"}, status=401)
-
-    data = _parse_json(request)
-    if data is None:
-        return JsonResponse({"error": "Invalid JSON payload"}, status=400)
-
-    raw_refresh = (data.get("refreshToken") or "").strip()
-    if raw_refresh:
-        RefreshToken.objects.filter(
-            user=user,
-            token_hash=hash_token(raw_refresh),
-            revoked_at__isnull=True,
-        ).update(revoked_at=timezone.now())
-
-    return HttpResponse(status=204)
-
-
-@require_GET
-def me(request):
-    user = _get_bearer_user(request)
-    if not user:
-        return JsonResponse({"error": "Unauthorized"}, status=401)
-
-    return JsonResponse(
-        {
-            "userId": user.user_code,
-            "email": user.email,
-            "fullName": user.full_name,
-            "role": user.role,
-        },
-        status=200,
-    )
-
-DEFAULT_PAGE_SIZE = 20
-MAX_PAGE_SIZE = 100
-
-
-def _error(message, status):
-    return JsonResponse({"error": message}, status=status)
-
-
-def _require_admin(request):
-    """Returns (admin_user, error_response)."""
-    user = _get_bearer_user(request)
-    if not user:
-        return None, _error("Unauthorized", 401)
-    if user.role != User.Role.ADMIN:
-        return None, _error("Forbidden: admin only", 403)
-    return user, None
 
 
 def _positive_int(value, default):
@@ -391,6 +139,231 @@ def _user_json(user):
                 block=profile.block,
             )
     return data
+
+
+# ---------------------------------------------------------------- endpoints
+
+
+@require_GET
+def health_check(request):
+    return JsonResponse(
+        {
+            "status": "UP",
+            "service": "auth-service",
+            "timestamp": timezone.now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        },
+        status=200,
+    )
+
+
+@csrf_exempt
+@require_POST
+def register(request):
+    _, denied = _require_admin(request)
+    if denied:
+        return denied
+
+    data = _parse_json(request)
+    if data is None:
+        return _error("Invalid JSON payload", 400)
+
+    role = (data.get("role") or "").strip().upper()
+    password = data.get("password") or ""
+    first = (data.get("firstName") or "").strip()
+    middle = (data.get("middleName") or "").strip()
+    last = (data.get("lastName") or "").strip()
+
+    if role not in {User.Role.STUDENT, User.Role.INSTRUCTOR}:
+        return _error("role must be STUDENT or INSTRUCTOR", 400)
+    if not password or not first or not last:
+        return _error("password, firstName and lastName are required", 400)
+
+    block = None
+    if role == User.Role.STUDENT:
+        block, block_error = _parse_block(data.get("block"))
+        if block_error:
+            return _error(block_error, 400)
+
+    email_local = None
+    if role == User.Role.INSTRUCTOR:
+        if not middle:
+            return _error("middleName is required for instructors", 400)
+        try:
+            email_local = build_instructor_email_local(first, middle, last)
+        except ValueError as exc:
+            return _error(str(exc), 400)
+
+    full_name = " ".join(part for part in (first, middle, last) if part)
+    user = None
+    student_id = None
+
+    # Retry in case two admins register at the same moment and get the same ID/email.
+    for _ in range(5):
+        try:
+            with transaction.atomic():
+                if role == User.Role.STUDENT:
+                    student_id = _next_student_id()
+                    if student_id is None:
+                        return _error("Student ID range is exhausted", 409)
+                    email = f"{student_id}@{EMAIL_DOMAIN}"
+                else:
+                    email = _unique_instructor_email(email_local)
+
+                user = User.objects.create(
+                    user_code=generate_user_code(),
+                    email=email,
+                    password_hash=hash_password(password),
+                    full_name=full_name,
+                    role=role,
+                    is_active=True,
+                )
+
+                if role == User.Role.STUDENT:
+                    StudentProfile.objects.create(
+                        user=user,
+                        student_id=student_id,
+                        firstname=first,
+                        middlename=middle,
+                        lastname=last,
+                        program=data.get("program"),
+                        year_level=data.get("yearLevel"),
+                        block=block,
+                        ntc_email=email,
+                        is_active=True,
+                    )
+                else:
+                    InstructorProfile.objects.create(
+                        user=user,
+                        firstname=first,
+                        middlename=middle,
+                        lastname=last,
+                        ntc_email=email,
+                        subjects=data.get("subjects") or [],
+                        is_active=True,
+                    )
+            break
+        except IntegrityError:
+            user = None
+            continue
+
+    if user is None:
+        return _error("Could not generate a unique account, please try again", 409)
+
+    body = {
+        "userId": user.user_code,
+        "email": user.email,
+        "fullName": user.full_name,
+        "role": user.role,
+        "createdAt": user.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if student_id:
+        body["studentId"] = student_id
+        body["block"] = block
+    return JsonResponse(body, status=201)
+
+
+@csrf_exempt
+@require_POST
+def login(request):
+    data = _parse_json(request)
+    if data is None:
+        return _error("Invalid JSON payload", 400)
+
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+
+    user = User.objects.filter(email=email, is_active=True).first()
+    if not user or not verify_password(password, user.password_hash):
+        return _error("Invalid credentials", 401)
+
+    access_token, expires_in = create_access_token(user)
+    raw_refresh, refresh_hash, expires_at = create_refresh_token_value()
+
+    RefreshToken.objects.create(
+        user=user,
+        token_hash=refresh_hash,
+        expires_at=expires_at,
+    )
+
+    return JsonResponse(
+        {
+            "accessToken": access_token,
+            "refreshToken": raw_refresh,
+            "tokenType": "Bearer",
+            "expiresIn": expires_in,
+        },
+        status=200,
+    )
+
+
+@csrf_exempt
+@require_POST
+def refresh_token(request):
+    data = _parse_json(request)
+    if data is None:
+        return _error("Invalid JSON payload", 400)
+
+    raw_refresh = (data.get("refreshToken") or "").strip()
+    if not raw_refresh:
+        return _error("refreshToken is required", 400)
+
+    token_record = (
+        RefreshToken.objects.select_related("user")
+        .filter(
+            token_hash=hash_token(raw_refresh),
+            revoked_at__isnull=True,
+            expires_at__gt=timezone.now(),
+            user__is_active=True,
+        )
+        .first()
+    )
+    if not token_record:
+        return _error("Invalid or expired refresh token", 401)
+
+    access_token, expires_in = create_access_token(token_record.user)
+    return JsonResponse({"accessToken": access_token, "expiresIn": expires_in})
+
+
+@csrf_exempt
+@require_POST
+def logout(request):
+    user = _get_bearer_user(request)
+    if not user:
+        return _error("Unauthorized", 401)
+
+    data = _parse_json(request)
+    if data is None:
+        return _error("Invalid JSON payload", 400)
+
+    raw_refresh = (data.get("refreshToken") or "").strip()
+    if raw_refresh:
+        RefreshToken.objects.filter(
+            user=user,
+            token_hash=hash_token(raw_refresh),
+            revoked_at__isnull=True,
+        ).update(revoked_at=timezone.now())
+
+    return HttpResponse(status=204)
+
+
+@require_GET
+def me(request):
+    user = _get_bearer_user(request)
+    if not user:
+        return _error("Unauthorized", 401)
+
+    return JsonResponse(
+        {
+            "userId": user.user_code,
+            "email": user.email,
+            "fullName": user.full_name,
+            "role": user.role,
+        }
+    )
+
+
+# ---------------------------------------------------------------- admin
+
 
 @require_GET
 def list_users(request):
@@ -463,7 +436,7 @@ def set_user_status(request, user_code):
         StudentProfile.objects.filter(user=user).update(is_active=is_active)
         InstructorProfile.objects.filter(user=user).update(is_active=is_active)
 
-        # Reactivating must not bring old sessions back.
+        # Deactivating must kill existing sessions.
         if not is_active:
             RefreshToken.objects.filter(user=user, revoked_at__isnull=True).update(
                 revoked_at=timezone.now()
