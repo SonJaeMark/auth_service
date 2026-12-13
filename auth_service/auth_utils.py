@@ -13,6 +13,7 @@ EMAIL_DOMAIN = "ntc.edu.ph"
 STUDENT_ID_START = 424001234
 STUDENT_ID_MAX = 424009999  # 42400 + 4 digits
 
+
 def hash_password(raw_password: str) -> str:
     return make_password(raw_password)
 
@@ -36,8 +37,8 @@ def create_access_token(user) -> tuple[str, int]:
         "iss": settings.JWT_ISSUER,
         "sub": user.user_code,
         # "sub": user.user_code,
-        "uid": str(user.id),
         "email": user.email,
+        "fullName": user.full_name,  # add
         "role": user.role,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(seconds=ttl)).timestamp()),
