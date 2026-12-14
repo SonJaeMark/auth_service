@@ -1,7 +1,7 @@
 # auth_service/urls.py
 from django.urls import path
 
-from . import views, views_users
+from . import views
 
 urlpatterns = [
     path("register", views.register, name="auth-register"),
