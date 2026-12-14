@@ -8,6 +8,8 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
+MIN_PASSWORD_LENGTH = 8
+
 from auth_service.auth_utils import (
     EMAIL_DOMAIN,
     STUDENT_ID_MAX,
@@ -443,3 +445,53 @@ def set_user_status(request, user_code):
             )
 
     return JsonResponse(_user_json(user))
+
+@csrf_exempt
+@require_POST
+def change_password(request):
+    user = _get_bearer_user(request)
+    if not user:
+        return _error("Unauthorized", 401)
+
+    data = _parse_json(request)
+    if not isinstance(data, dict):
+        return _error("Invalid JSON payload", 400)
+
+    current = data.get("currentPassword")
+    new = data.get("newPassword")
+    if not isinstance(current, str) or not isinstance(new, str) or not current or not new:
+        return _error("currentPassword and newPassword are required", 400)
+    if len(new) < MIN_PASSWORD_LENGTH:
+        return _error(
+            f"newPassword must be at least {MIN_PASSWORD_LENGTH} characters", 400
+        )
+    if new == current:
+        return _error("newPassword must be different from currentPassword", 400)
+
+    # 403, not 401: clients treat 401 as "token expired" and try to refresh.
+    if not verify_password(current, user.password_hash):
+        return _error("Current password is incorrect", 403)
+
+    with transaction.atomic():
+        user.password_hash = hash_password(new)
+        user.save(update_fields=["password_hash", "updated_at"])
+
+        # Sign out every other device, then give this one a fresh session.
+        RefreshToken.objects.filter(user=user, revoked_at__isnull=True).update(
+            revoked_at=timezone.now()
+        )
+        access_token, expires_in = create_access_token(user)
+        raw_refresh, refresh_hash, expires_at = create_refresh_token_value()
+        RefreshToken.objects.create(
+            user=user, token_hash=refresh_hash, expires_at=expires_at
+        )
+
+    return JsonResponse(
+        {
+            "accessToken": access_token,
+            "refreshToken": raw_refresh,
+            "tokenType": "Bearer",
+            "expiresIn": expires_in,
+        },
+        status=200,
+    )

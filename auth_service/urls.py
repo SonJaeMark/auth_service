@@ -11,4 +11,5 @@ urlpatterns = [
     path("me", views.me, name="auth-me"),
     path("users", views.list_users, name="auth-users"),
     path("users/<str:user_code>/status", views.set_user_status, name="auth-user-status"),
+    path("change-password", views.change_password, name="auth-change-password"),
 ]
