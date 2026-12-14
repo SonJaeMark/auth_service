@@ -37,6 +37,7 @@ def create_access_token(user) -> tuple[str, int]:
         "iss": settings.JWT_ISSUER,
         "sub": user.user_code,
         # "sub": user.user_code,
+        "uid": str(user.id), 
         "email": user.email,
         "fullName": user.full_name,  # add
         "role": user.role,
